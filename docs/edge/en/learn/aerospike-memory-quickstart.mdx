@@ -18,14 +18,13 @@ This quickstart runs a server with no authentication configured, and the storage
 - Python 3.11 or newer.
 - Docker.
 - An embedding provider configured the way you would for any `Memory` use. The default embedder needs `OPENAI_API_KEY`; to use another provider, pass `embedder=` to `Memory`.
-- A client that supports vector values. Embeddings are stored as native vector values, so the Aerospike client must support them. Read the Client requirements section under Limits in the [design doc](/edge/en/learn/aerospike-memory-design) before you rely on this in a project.
 
 ## Start a server
 
-Run the Aerospike server image. The ports are published on the loopback address only, because this server has no authentication.
+Run the tested Aerospike Enterprise Server 8.2.1.0 image. The ports are published on the loopback address only, because this server has no authentication.
 
 ```bash
-docker run -d --name crewai-aerospike --ulimit nofile=15000:15000 -p 127.0.0.1:3000-3002:3000-3002 aerospike/aerospike-server
+docker run -d --name crewai-aerospike --ulimit nofile=15000:15000 -p 127.0.0.1:3000-3002:3000-3002 aerospike/aerospike-server-enterprise:8.2.1.0
 ```
 
 The server needs a few seconds to start. The image's default configuration includes a namespace named `test`, which the example below uses. To use another namespace, change the last part of the spec.
@@ -36,7 +35,11 @@ The server needs a few seconds to start. The image's default configuration inclu
 pip install "crewai[aerospike]"
 ```
 
-The `aerospike` extra installs the `aerospike-sdk` client and `numpy`, and needs Python 3.11 or newer.
+The `aerospike` extra installs `aerospike-sdk==1.1.0` from PyPI and `numpy`. The SDK requires Aerospike Server 8.2.0 or later; the backend does not require the native vector features introduced in 8.2.1.
+
+<Warning>
+If you used the preview backend, use a fresh `set_prefix` for this release. To keep preview memories, export them with the preview tooling and re-save the records in the new prefix. The backend does not migrate or delete the old data. See [Storage format and preview upgrades](/edge/en/learn/aerospike-memory-design#storage-format-and-preview-upgrades).
+</Warning>
 
 ## Use it
 
@@ -75,7 +78,7 @@ Running the script prints one line per recalled memory, with the score, the scop
 0.74  /demo/planning  The Q3 launch is planned for the first week of October.
 ```
 
-The score is the combined relevance score that `recall` reports, so its exact value depends on your embedder. If the line appears, the record was written to the server and read back through the vector search.
+The score is the combined relevance score that `recall` reports, so its exact value depends on your embedder. If the line appears, the record was written to the server and retrieved through client-side cosine ranking.
 
 When you are done, stop and remove the server with `docker rm -f crewai-aerospike`.
 

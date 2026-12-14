@@ -12,12 +12,12 @@ Register it once at application startup, then select it with an
 
 Every other storage spec is left to the built-in backends. Each logical scope
 is stored as one record whose map bins hold the memory entries, and embeddings
-are stored as native vector values inside that record. A scope gets a further
-record (a chunk) only when the first one nears its size limit.
+are stored as little-endian float32 blobs inside that record. A scope gets a
+further record (a chunk) only when the first one nears its size limit.
 
 Cost model. Search is a brute-force scan and rank: there is no
-approximate-nearest-neighbor index and the server does not rank vectors nested
-in a map. Each query narrows the candidate records on the server (by scope
+approximate-nearest-neighbor index and server Top-K ranks records, not memories
+inside a map. Each query narrows the candidate records on the server (by scope
 prefix through a secondary index, and by category), then reads the embeddings of
 every candidate memory and computes cosine similarity on the client. Bytes moved
 and compute grow linearly with candidate count times embedding dimension, so
@@ -67,6 +67,7 @@ import re
 import threading
 import time
 from typing import Any, TypeVar
+from uuid import uuid4
 
 import numpy as np
 
@@ -97,6 +98,10 @@ _QUERY_KEY_RE = re.compile(r"[A-Za-z0-9_]{1,40}")
 
 _EPOCH = datetime(1970, 1, 1)
 
+# Keep the preview's 256 KiB float32 embedding limit for the blob format.
+_EMBEDDING_DTYPE = np.dtype("<f4")
+_MAX_EMBEDDING_DIM = 65_536
+
 # Fixed per-entry overhead added to the payload estimate of a saved memory.
 _ENTRY_OVERHEAD_BYTES = 128
 
@@ -119,14 +124,14 @@ _PROBE_WINDOW = 8
 _GENERATION_RETRIES = 5
 
 _MIN_TS = -(2**62)
-_STORE_FORMAT = 1
+_STORE_FORMAT = 2
 _TRUNCATE_WAIT_SECONDS = 10.0
 
 # Secondary indexes: (name suffix, bin, element type, collection kind).
 _INDEX_SPECS = (
     ("scope_idx", "anc", "string", "LIST"),
     ("cats_idx", "cats", "string", "LIST"),
-    ("created_idx", "created_at", "numeric", "LIST"),
+    ("created_idx", "created_at", "integer", "LIST"),
     ("memids_idx", "mem", "string", "MAP_KEYS"),
 )
 _indexes_ready: set[tuple[str, int, str, str]] = set()
@@ -251,7 +256,7 @@ def _sdk() -> tuple[Any, Any]:
         sync = importlib.import_module("aerospike_sdk.sync")
     except ImportError as exc:
         raise ImportError(
-            "The Aerospike memory backend needs the Aerospike client. "
+            "The Aerospike memory backend requires Python 3.11+ and the Aerospike SDK. "
             'Install it with: pip install "crewai[aerospike]"'
         ) from exc
     return sdk, sync
@@ -349,15 +354,24 @@ def _close_cluster(cluster: Any) -> None:
         _logger.debug("Error closing Aerospike connection", exc_info=True)
 
 
-def _to_vector(values: Any) -> Any:
-    """Build the SDK's native float32 vector value from a sequence of floats."""
-    sdk, _ = _sdk()
-    return sdk.Vector(np.asarray(values, dtype=np.float32))
+def _encode_embedding(values: list[float]) -> bytes:
+    """Encode a nonempty, finite embedding as a little-endian float32 blob."""
+    if not 0 < len(values) <= _MAX_EMBEDDING_DIM:
+        raise ValueError(
+            f"An embedding must have 1 to {_MAX_EMBEDDING_DIM} dimensions."
+        )
+    # Finite float64 inputs can overflow when narrowed to float32.
+    with np.errstate(over="ignore"):
+        array = np.asarray(values, dtype=_EMBEDDING_DTYPE)
+    if array.ndim != 1:
+        raise ValueError("An embedding must be one-dimensional.")
+    if not np.isfinite(array).all():
+        raise ValueError("An embedding must contain only finite float32 values.")
+    return array.tobytes()
 
 
-def _from_vector(value: Any) -> np.ndarray[Any, np.dtype[np.float32]]:
-    """Return a float32 numpy array from a stored native vector value."""
-    return np.asarray(value.numpy_value, dtype=np.float32)
+class CorruptAerospikeEmbeddingError(ValueError):
+    """A stored Aerospike embedding violates the store's float32 format."""
 
 
 def _check_dimension(stored: int | None, new: int) -> None:
@@ -555,7 +569,7 @@ class _Item:
 
     id: str
     entry: dict[str, Any]
-    vector: Any
+    embedding_blob: bytes | None
     size: int
 
 
@@ -625,6 +639,10 @@ class AerospikeStorage:
             chunk_limit_bytes: Payload estimate at which a scope record is
                 considered full and a new chunk is started. At most
                 ``_MAX_CHUNK_LIMIT_BYTES``.
+
+        Raises:
+            RuntimeError: If the set prefix has an incompatible format or invalid
+                store metadata.
         """
         if not 0 < chunk_limit_bytes <= _MAX_CHUNK_LIMIT_BYTES:
             raise ValueError(
@@ -641,6 +659,8 @@ class AerospikeStorage:
         self._lock = threading.Lock()
         self._dim: int | None = None
         self._open_chunks: dict[str, tuple[int, int]] = {}
+        if self._stored_dim() is None:
+            self._reject_unmarked_chunks()
         self._ensure_indexes()
 
     @property
@@ -663,6 +683,39 @@ class AerospikeStorage:
 
     # -- schema -------------------------------------------------------------
 
+    def _incompatible_format(self, found: str) -> RuntimeError:
+        return RuntimeError(
+            f"Incompatible Aerospike memory format for set_prefix "
+            f"{self._spec.set_prefix!r}: expected fmt={_STORE_FORMAT}, "
+            f"found {found}. Use a fresh set_prefix. To keep preview "
+            "memories, export them with the preview tooling and re-save "
+            "them into the new prefix; existing data is not migrated."
+        )
+
+    def _reject_unmarked_chunks(self) -> None:
+        """Detect preview chunks in a store that never saved an embedding."""
+        exp = self._api.Exp
+        unmarked_chunk = exp.and_(
+            [
+                exp.bin_exists("scope"),
+                exp.bin_exists("chunk"),
+                exp.not_(exp.bin_exists("rev")),
+            ]
+        )
+        # Confirm an empty result once, as for other scans: the preview server
+        # build could occasionally return zero rows for a populated set.
+        for _ in range(2):
+            row = (
+                self._session.query(self._scope_set)
+                .where(unmarked_chunk)
+                .with_no_bins()
+                .limit(1)
+                .first()
+            )
+            if row is not None:
+                row.or_raise()
+                raise self._incompatible_format("a scope chunk without rev")
+
     def _ensure_indexes(self) -> None:
         """Create the four secondary indexes once per process and set prefix.
 
@@ -677,11 +730,11 @@ class AerospikeStorage:
             api = self._api
             for suffix, bin_name, kind, collection in _INDEX_SPECS:
                 builder = (
-                    self._session.index(dataset=self._scope_set)
+                    self._session.index(self._scope_set)
                     .on_bin(bin_name)
                     .named(f"{spec.set_prefix}_{suffix}")
                 )
-                builder = builder.string() if kind == "string" else builder.numeric()
+                builder = builder.string() if kind == "string" else builder.integer()
                 builder = builder.collection(
                     getattr(api.CollectionIndexType, collection)
                 )
@@ -698,18 +751,30 @@ class AerospikeStorage:
         with self._lock:
             if self._dim is not None and not refresh:
                 return self._dim
-        row = self._read_bins([self._meta_key], ["dim"])[0]
-        dim = int(row[0]["dim"]) if row and row[0].get("dim") is not None else None
+        row = self._read_bins([self._meta_key], ["dim", "fmt"])[0]
+        dim = None
+        # Both formats only create the meta record when writing the first embedding.
+        if row is not None:
+            bins, _ = row
+            fmt = bins.get("fmt")
+            if fmt != _STORE_FORMAT:
+                raise self._incompatible_format(f"fmt={fmt!r}")
+            dim = bins.get("dim")
+            if type(dim) is not int or not 1 <= dim <= _MAX_EMBEDDING_DIM:
+                raise RuntimeError(
+                    f"Invalid Aerospike memory metadata for set_prefix "
+                    f"{self._spec.set_prefix!r}: fmt={_STORE_FORMAT} requires dim "
+                    f"to be an integer between 1 and {_MAX_EMBEDDING_DIM}; "
+                    f"found dim={dim!r}."
+                )
         with self._lock:
             self._dim = dim
         return dim
 
     def _ensure_dimension(self, new_dim: int) -> None:
         """Record the dimension on the first embedding and reject any other."""
-        stored = self._stored_dim()
-        if stored is not None and stored != new_dim:
-            # The cached value may predate a reset by another storage.
-            stored = self._stored_dim(refresh=True)
+        # A cached dimension may predate a reset or the creation of preview metadata.
+        stored = self._stored_dim(refresh=True)
         if stored is None:
             try:
                 self._session.insert(self._meta_key).bin("dim").set_to(new_dim).bin(
@@ -723,6 +788,43 @@ class AerospikeStorage:
                     self._dim = new_dim
                 return
         _check_dimension(stored, new_dim)
+
+    def _stored_dim_for(self, dimension: int) -> int | None:
+        """Refresh on mismatch in case another client reset the store."""
+        stored = self._stored_dim()
+        if stored is not None and stored != dimension:
+            return self._stored_dim(refresh=True)
+        return stored
+
+    @staticmethod
+    def _decode_embedding(
+        blob: object, expected_dim: int | None
+    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+        """Validate a stored blob against the caller's observed store dimension."""
+        if (
+            not isinstance(blob, bytes)
+            or not blob
+            or len(blob) % _EMBEDDING_DTYPE.itemsize
+        ):
+            raise CorruptAerospikeEmbeddingError(
+                "Invalid Aerospike embedding blob (expected float32 bytes)."
+            )
+        dimension = len(blob) // _EMBEDDING_DTYPE.itemsize
+        if expected_dim is None:
+            raise CorruptAerospikeEmbeddingError(
+                "Invalid Aerospike embedding blob: store dimension is missing."
+            )
+        if dimension != expected_dim:
+            raise CorruptAerospikeEmbeddingError(
+                f"Invalid Aerospike embedding blob: expected {expected_dim} dimensions, "
+                f"found {dimension}."
+            )
+        array = np.frombuffer(blob, dtype=_EMBEDDING_DTYPE)
+        if not np.isfinite(array).all():
+            raise CorruptAerospikeEmbeddingError(
+                "Invalid Aerospike embedding blob: expected only finite float32 values."
+            )
+        return array
 
     # -- low-level reads ----------------------------------------------------
 
@@ -787,13 +889,21 @@ class AerospikeStorage:
     def _fetch_entries(
         self, requests: list[tuple[Any, list[str]]], with_emb: bool
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-        """Read exactly the given memory ids from each record, on the server.
+        """Return a ``(mem entries, embedding blobs)`` pair per request, in order."""
+        return [
+            (row[0].get("mem") or {}, row[0].get("emb") or {}) if row else ({}, {})
+            for row in self._read_entries(requests, with_emb)
+        ]
 
-        Returns one ``(mem entries, emb vectors)`` pair per request, in order.
-        """
-        out: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        if not requests:
-            return out
+    def _read_entries(
+        self,
+        requests: list[tuple[Any, list[str]]],
+        with_emb: bool,
+        *,
+        with_rev: bool = False,
+    ) -> list[tuple[dict[str, Any], int] | None]:
+        """Read only the requested memory ids, with the generation of each record."""
+        out: list[tuple[dict[str, Any], int] | None] = []
         for start in range(0, len(requests), _BATCH_KEYS):
             window = requests[start : start + _BATCH_KEYS]
             builder: Any = None
@@ -806,6 +916,8 @@ class AerospikeStorage:
                     builder = (
                         builder.bin("emb").on_map_key_list(ids).get_keys_and_values()
                     )
+                if with_rev:
+                    builder = builder.bin("rev").get()
             with builder.include_missing_keys().execute() as stream:
                 rows = list(stream)
             if len(rows) != len(window):
@@ -814,13 +926,12 @@ class AerospikeStorage:
                 )
             for row in rows:
                 if row.is_ok and row.record is not None:
-                    bins = row.record.bins
-                    out.append((bins.get("mem") or {}, bins.get("emb") or {}))
+                    out.append((row.record.bins, row.record.generation))
                 elif row.result_code == self._api.ResultCode.KEY_NOT_FOUND_ERROR:
-                    out.append(({}, {}))
+                    out.append(None)
                 else:
                     row.or_raise()
-                    out.append(({}, {}))
+                    out.append(None)
         return out
 
     def _categories_exp(self, categories: list[str]) -> Any:
@@ -982,8 +1093,8 @@ class AerospikeStorage:
             raise ValueError(
                 f"A memory is too large to store ({_MAX_ENTRY_BYTES} byte limit)."
             )
-        vector = _to_vector(record.embedding) if record.embedding else None
-        return _Item(record.id, entry, vector, size)
+        blob = _encode_embedding(record.embedding) if record.embedding else None
+        return _Item(record.id, entry, blob, size)
 
     def _open_chunk(self, scope: str) -> tuple[int, int]:
         """Chunk that takes the next write for a scope, and its estimated bytes."""
@@ -1009,6 +1120,8 @@ class AerospikeStorage:
             .set_to(scope)
             .bin("chunk")
             .set_to(chunk)
+            .bin("rev")
+            .set_to(uuid4().hex)
             .bin("anc")
             .list_append_items(
                 _ancestors(scope), unique=True, no_fail=True, partial=True
@@ -1016,12 +1129,14 @@ class AerospikeStorage:
             .bin("mem")
             .map_upsert_items({i.id: i.entry for i in items})
         )
-        embedded = {i.id: i.vector for i in items if i.vector is not None}
-        plain = [i.id for i in items if i.vector is None]
+        embedded = {
+            i.id: i.embedding_blob for i in items if i.embedding_blob is not None
+        }
+        plain = [i.id for i in items if i.embedding_blob is None]
         if embedded:
             builder = builder.bin("emb").map_upsert_items(embedded)
         if plain:
-            # A replaced memory without an embedding must not keep a stale vector.
+            # A replaced memory without an embedding must not keep a stale blob.
             builder = builder.bin("emb").on_map_key_list(plain).remove()
         categories = list(dict.fromkeys(c for i in items for c in i.entry["cat"]))
         if categories:
@@ -1101,12 +1216,12 @@ class AerospikeStorage:
             self._check_record(record, scope)
             scopes.append(scope)
         dimension = _batch_dimension(records)
-        if dimension:
-            self._ensure_dimension(dimension)
         by_scope: dict[str, dict[str, _Item]] = {}
         for record, scope in zip(records, scopes, strict=True):
             item = self._prepare(record, len(record.embedding or ()))
             by_scope.setdefault(scope, {})[record.id] = item
+        if dimension:
+            self._ensure_dimension(dimension)
         self._write_items({s: list(items.values()) for s, items in by_scope.items()})
 
     def _remove_entries(
@@ -1179,9 +1294,9 @@ class AerospikeStorage:
         scope = _normalize_scope(record.scope)
         self._check_record(record, scope)
         dimension = len(record.embedding or ())
+        item = self._prepare(record, dimension)
         if dimension:
             self._ensure_dimension(dimension)
-        item = self._prepare(record, dimension)
         locations = self._locate([record.id]).get(record.id, [])
         in_place = next((loc for loc in locations if loc[0] == scope), None)
         if in_place is None:
@@ -1195,54 +1310,90 @@ class AerospikeStorage:
     def _replace_in_place(self, location: tuple[str, int], item: _Item) -> None:
         scope, chunk = location
         key = self._key(scope, chunk)
-        ((old_entries, old_vectors),) = self._fetch_entries([(key, [item.id])], True)
-        old = old_entries.get(item.id)
-        # update-only: a record deleted meanwhile must not come back half-built.
-        builder = (
-            self._session.update(key).bin("mem").map_upsert_items({item.id: item.entry})
-        )
-        if item.vector is not None:
-            builder = builder.bin("emb").map_upsert_items({item.id: item.vector})
-        else:
-            builder = builder.bin("emb").on_map_key_list([item.id]).remove()
-        if item.entry["cat"]:
-            builder = builder.bin("cats").list_append_items(
-                item.entry["cat"], unique=True, no_fail=True, partial=True
-            )
-        delta = item.size
-        if old is not None:
-            dim = self._stored_dim() or 0
-            delta -= _estimate_bytes(item.id, old, dim if item.id in old_vectors else 0)
-            if old["ts"] != item.entry["ts"]:
-                row = self._read_bins([key], ["mem"])[0]
-                shared = row is not None and any(
-                    e["ts"] == old["ts"]
-                    for i, e in (row[0].get("mem") or {}).items()
+        api = self._api
+        new_ts = item.entry["ts"]
+        for _ in range(_GENERATION_RETRIES):
+            (row,) = self._read_entries([(key, [item.id])], True, with_rev=True)
+            if row is None:
+                break
+            bins, generation = row
+            rev = bins.get("rev")
+            if rev is None:
+                raise self._incompatible_format("a scope chunk without rev")
+            old = (bins.get("mem") or {}).get(item.id)
+            old_ts = old["ts"] if old is not None else None
+            remove_ts = False
+            if old_ts is not None and old_ts != new_ts:
+                # Only a timestamp change needs the full mem bin to check for sharing.
+                full = self._read_bins([key], ["mem", "rev"])[0]
+                if full is None:
+                    break
+                full_bins, full_generation = full
+                if full_generation != generation or full_bins.get("rev") != rev:
+                    continue
+                remove_ts = not any(
+                    e["ts"] == old_ts
+                    for i, e in (full_bins.get("mem") or {}).items()
                     if i != item.id
                 )
-                if not shared:
-                    builder = (
-                        builder.bin("created_at").on_list_value(old["ts"]).remove()
-                    )
-                builder = builder.bin("created_at").list_append_items(
-                    [item.entry["ts"]]
+
+            # A deleted and recreated chunk can have the same generation.
+            builder = (
+                self._session.update(key)
+                .ensure_generation_is(generation)
+                .where(api.Exp.eq(api.Exp.string_bin("rev"), api.Exp.string_val(rev)))
+                .fail_on_filtered_out()
+                .bin("mem")
+                .map_upsert_items({item.id: item.entry})
+            )
+            if item.embedding_blob is not None:
+                builder = builder.bin("emb").map_upsert_items(
+                    {item.id: item.embedding_blob}
                 )
-        try:
-            builder.bin("bytes").add(delta).execute().close()
-        except self._api.RecordNotFoundError:
-            self._write_items({scope: [item]})
+            else:
+                builder = builder.bin("emb").on_map_key_list([item.id]).remove()
+            if item.entry["cat"]:
+                builder = builder.bin("cats").list_append_items(
+                    item.entry["cat"], unique=True, no_fail=True, partial=True
+                )
+            if remove_ts:
+                builder = builder.bin("created_at").on_list_value(old_ts).remove()
+            if old_ts != new_ts:
+                builder = builder.bin("created_at").list_append_items([new_ts])
+            delta = item.size
+            if old is not None:
+                old_blobs = bins.get("emb") or {}
+                dim = None
+                if item.id in old_blobs:
+                    blob = old_blobs[item.id]
+                    length = len(blob) if isinstance(blob, bytes) else 0
+                    dim = self._stored_dim_for(length // _EMBEDDING_DTYPE.itemsize)
+                delta -= _estimate_bytes(item.id, old, dim or 0)
+            try:
+                builder.bin("bytes").add(delta).execute().close()
+            except (api.GenerationError, api.FilteredOutError):
+                continue
+            except api.RecordNotFoundError:
+                break
+            return
+        else:
+            raise RuntimeError("Could not replace memory because of concurrent writes.")
+        self._write_items({scope: [item]})
 
     @_off_event_loop
     def get_record(self, record_id: str) -> MemoryRecord | None:
+        """Read a memory by ID, raising on a corrupt stored embedding."""
         for scope, chunk in self._locate([record_id]).get(record_id, []):
-            ((entries, vectors),) = self._fetch_entries(
+            ((entries, blobs),) = self._fetch_entries(
                 [(self._key(scope, chunk), [record_id])], True
             )
             entry = entries.get(record_id)
             if entry is None:
                 continue
-            vector = vectors.get(record_id)
-            embedding = _from_vector(vector).tolist() if vector is not None else None
+            embedding = None
+            if record_id in blobs:
+                stored = self._stored_dim(refresh=True)
+                embedding = self._decode_embedding(blobs[record_id], stored).tolist()
             return _entry_to_record(scope, record_id, entry, embedding)
         return None
 
@@ -1299,36 +1450,36 @@ class AerospikeStorage:
             ValueError: If ``limit`` is not a positive integer.
             EmbeddingDimensionMismatchError: If the query dimension differs
                 from the stored one.
+            CorruptAerospikeEmbeddingError: If a stored embedding is malformed.
         """
         limit = _check_limit(limit)
         if not query_embedding:
             return []
         query = np.asarray(query_embedding, dtype=np.float64)
-        stored = self._stored_dim()
-        if stored is not None and stored != query.shape[0]:
-            stored = self._stored_dim(refresh=True)
+        query_dim = query.shape[0]
+        # Another client may have reset the store since we cached its dimension.
+        stored = self._stored_dim(refresh=True)
         if stored is None:
             return []
-        _check_dimension(stored, int(query.shape[0]))
+        _check_dimension(stored, query_dim)
 
         ranked: list[tuple[float, str, str, int]] = []
         for bins in self._iter_candidates(scope_prefix, categories, ("emb",)):
-            stored_vectors = bins.get("emb") or {}
+            blobs = bins.get("emb") or {}
             room = _SCAN_ENTRIES_LIMIT - len(ranked)
-            if len(stored_vectors) > room:
+            if len(blobs) > room:
                 _logger.warning(
                     "Aerospike memory search stopped after %d memories; "
                     "narrow the scope for complete results.",
                     _SCAN_ENTRIES_LIMIT,
                 )
-                stored_vectors = dict(list(stored_vectors.items())[:room])
-            if stored_vectors:
+                blobs = dict(list(blobs.items())[:room])
+            if blobs:
                 matrix = np.vstack(
-                    [_from_vector(v) for v in stored_vectors.values()]
+                    [self._decode_embedding(blob, stored) for blob in blobs.values()]
                 ).astype(np.float64)
-                _check_dimension(int(matrix.shape[1]), int(query.shape[0]))
                 scores = _cosine_scores(matrix, query)
-                for record_id, score in zip(stored_vectors, scores, strict=True):
+                for record_id, score in zip(blobs, scores, strict=True):
                     ranked.append(
                         (float(score), record_id, bins["scope"], int(bins["chunk"]))
                     )
@@ -1357,13 +1508,13 @@ class AerospikeStorage:
                 )
             )
             for score, record_id, scope, chunk in tranche:
-                entries, vectors = fetched[(scope, chunk)]
+                entries, blobs = fetched[(scope, chunk)]
                 entry = entries.get(record_id)
-                if entry is None or record_id not in vectors:
+                if entry is None or record_id not in blobs:
                     continue
                 if not _entry_matches(entry, categories, metadata_filter):
                     continue
-                embedding = _from_vector(vectors[record_id]).tolist()
+                embedding = self._decode_embedding(blobs[record_id], stored).tolist()
                 results.append(
                     (_entry_to_record(scope, record_id, entry, embedding), score)
                 )

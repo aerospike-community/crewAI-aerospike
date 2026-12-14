@@ -8,10 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import logging
+import struct
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
 
 import crewai.memory.storage.aerospike_storage as aerospike_storage
@@ -42,6 +42,8 @@ def storage(monkeypatch: pytest.MonkeyPatch) -> AerospikeStorage:
     monkeypatch.setattr(
         aerospike_storage, "_sdk", lambda: (SimpleNamespace(DataSet=data_set), None)
     )
+    monkeypatch.setattr(AerospikeStorage, "_read_bins", lambda self, keys, bins: [None])
+    monkeypatch.setattr(AerospikeStorage, "_reject_unmarked_chunks", lambda self: None)
     monkeypatch.setattr(AerospikeStorage, "_ensure_indexes", lambda self: None)
     return AerospikeStorage(AerospikeSpec("localhost", 3000, "test"))
 
@@ -123,6 +125,8 @@ def test_save_rejects_oversized_input_before_touching_the_server(
         MemoryRecord(content="x", categories=["c" * 2_000]),
         MemoryRecord(content="x", id="i" * 2_000),
         MemoryRecord(content="x" * (aerospike_storage._MAX_ENTRY_BYTES + 1)),
+        MemoryRecord(content="x", embedding=[0.0] * 65_537),
+        MemoryRecord(content="x", embedding=[1e39]),
     ]
 
     for record in cases:
@@ -146,8 +150,8 @@ def test_empty_id_list_is_treated_as_no_id_filter(
     assert deleted_scopes == [None, "/a"]
 
 
-def _vector(*values: float) -> Any:
-    return SimpleNamespace(numpy_value=np.array(values, dtype=np.float32))
+def _embedding_blob(*values: float) -> bytes:
+    return struct.pack(f"<{len(values)}f", *values)
 
 
 def test_search_stops_reading_at_the_entry_cap(
@@ -164,7 +168,7 @@ def test_search_stops_reading_at_the_entry_cap(
             yield {
                 "scope": f"/s{chunk}",
                 "chunk": 0,
-                "emb": {f"{chunk}-{i}": _vector(1.0, 0.0) for i in range(3)},
+                "emb": {f"{chunk}-{i}": _embedding_blob(1.0, 0.0) for i in range(3)},
             }
 
     def fetch(
@@ -173,7 +177,7 @@ def test_search_stops_reading_at_the_entry_cap(
         return [
             (
                 {i: {"c": i, "ts": 1, "cat": [], "md": "{}"} for i in ids},
-                {i: _vector(1.0, 0.0) for i in ids},
+                {i: _embedding_blob(1.0, 0.0) for i in ids},
             )
             for _key, ids in requests
         ]
@@ -196,7 +200,11 @@ def test_search_clamps_the_limit(
     monkeypatch.setattr(aerospike_storage, "_MAX_LIMIT", 2)
 
     def candidates(self: AerospikeStorage, *_args: Any, **_kwargs: Any) -> Iterator[Any]:
-        yield {"scope": "/s", "chunk": 0, "emb": {f"m{i}": _vector(1.0, 0.0) for i in range(6)}}
+        yield {
+            "scope": "/s",
+            "chunk": 0,
+            "emb": {f"m{i}": _embedding_blob(1.0, 0.0) for i in range(6)},
+        }
 
     def fetch(
         self: AerospikeStorage, requests: list[tuple[Any, list[str]]], with_emb: bool
@@ -204,7 +212,7 @@ def test_search_clamps_the_limit(
         return [
             (
                 {i: {"c": i, "ts": 1, "cat": [], "md": "{}"} for i in ids},
-                {i: _vector(1.0, 0.0) for i in ids},
+                {i: _embedding_blob(1.0, 0.0) for i in ids},
             )
             for _key, ids in requests
         ]

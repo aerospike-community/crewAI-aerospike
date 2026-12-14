@@ -7,9 +7,9 @@ mode: "wide"
 
 ## Overview
 
-The Aerospike backend is an implementation of the `StorageBackend` protocol that CrewAI's unified `Memory` uses for persistence. It lives in `crewai.memory.storage.aerospike_storage` and ships behind an optional extra, `pip install "crewai[aerospike]"`, which installs the `aerospike-sdk` client. The client is imported lazily, so nothing changes for projects that do not use it.
+The Aerospike backend is an implementation of the `StorageBackend` protocol that CrewAI's unified `Memory` uses for persistence. It lives in `crewai.memory.storage.aerospike_storage` and ships behind an optional extra, `pip install "crewai[aerospike]"`, which installs `aerospike-sdk==1.1.0` from PyPI. The client is imported lazily, so nothing changes for projects that do not use it.
 
-Every logical scope is stored as one Aerospike record whose bins hold that scope's memories, and each memory's embedding is stored as a native vector value inside that record. Search is a brute-force scan and rank, not an approximate-nearest-neighbor lookup. The sections below explain each decision and what it costs. To try the backend first, follow the [quickstart](/edge/en/learn/aerospike-memory-quickstart).
+Every logical scope is stored as one Aerospike record whose bins hold that scope's memories, and each memory's embedding is stored as a float32 blob inside that record. Search is a brute-force scan and rank, not an approximate-nearest-neighbor lookup. The sections below explain each decision and what it costs. To try the backend first, follow the [quickstart](/edge/en/learn/aerospike-memory-quickstart).
 
 ## How it plugs in
 
@@ -51,11 +51,12 @@ Each scope record has the string key `<scope>|<chunk>`, for example `/team/sales
 |---|---|---|
 | `scope` | string | The normalized scope path |
 | `chunk` | integer | The chunk number |
+| `rev` | string | A random 32-character hexadecimal token set on each grouped save |
 | `anc` | list of strings | The scope and each ancestor, for example `["/", "/team", "/team/sales"]` |
 | `cats` | list of strings | The distinct categories ever added to this record |
 | `created_at` | list of integers | The creation time of each memory in the record, in microseconds since the epoch, UTC |
 | `mem` | map of string to map | Memory id to the memory's entry |
-| `emb` | map of string to vector | Memory id to the memory's embedding, as a native float32 vector value |
+| `emb` | map of string to blob | Memory id to the memory's embedding, as little-endian float32 bytes |
 | `bytes` | integer | A running estimate of the payload size, used for chunking |
 
 Each entry in `mem` is a map with these keys:
@@ -73,13 +74,19 @@ Each entry in `mem` is a map with these keys:
 
 ### The meta record
 
-The `P_meta` set holds one record with the key `store`. Its `dim` bin holds the embedding dimension of the store, set when the first embedding is saved, and its `fmt` bin holds the storage format version, currently 1.
+The `P_meta` set holds one record with the key `store`. It is created when the first embedding is saved, with the store's embedding dimension in `dim` and the storage format version (`2`) in `fmt`.
+
+### Storage format and preview upgrades
+
+Format 2 stores embeddings as blobs rather than the preview's nested native vectors (`fmt=1`). The backend refuses to open a prefix whose metadata identifies an incompatible format. If there is no metadata, it checks the scope set for chunks missing the `rev` bin before creating indexes. This also rejects preview prefixes that never stored an embedding, while allowing empty prefixes and format 2 prefixes with only unembedded memories.
+
+To upgrade, export the records from the old prefix using the preview tooling, configure a fresh `set_prefix` (for example, `?set_prefix=crewai_memory_v2`), then re-save the exported memories in the new store. Keep the old sets intact until you verify the new store. There is no automatic conversion or deletion. Do not point preview clients at the new prefix.
 
 ### Why these choices
 
 One record per scope, with map and list bins, fits how memory is used. Listing, counting, describing and deleting work on a scope or a subtree of scopes, so a scope's memories are read together, and a write that touches a scope is one atomic call on one record. One record per memory would need an index entry and a key per memory and would turn each of those operations into many small reads. The price is that a record can grow, which is why records are chunked.
 
-Embeddings sit in their own bin so that each kind of read touches only what it needs. Listings, scope information and category counts read only `mem`. Search ranking reads only `emb`, then fetches the entries of the hits by key. The embeddings are native vector values in a map keyed by memory id, not packed bytes, so the stored data is typed as vectors and the code needs no byte-order or packing convention.
+Embeddings sit in their own bin so that each kind of read touches only what it needs. Listings, scope information and category counts read only `mem`. Search ranking reads only `emb`, then fetches the entries of the hits by key. The released SDK and server support native vectors only as top-level bins, not as map values. The blobs use four bytes per dimension, with no header and no per-element overhead from storing a list.
 
 Metadata is stored as JSON text because it is an arbitrary dictionary. Text round-trips any structure exactly. Metadata filters are applied by the client to the decoded values, and there is no index on metadata.
 
@@ -114,7 +121,7 @@ A worked example: 10,000 candidate memories at 1,536 dimensions is 10,000 times 
 
 The main control is the query's scope. A query with a scope prefix reads only the records under that prefix, so give `recall` a scope whenever you know where the answer lives. Categories narrow the candidates further.
 
-Ranking runs in the client because each memory's vector is nested inside its scope record's map, one record holds many memories, and server-side vector ranking is not used. After scoring, the backend fetches the entries of only the best results by key and applies the exact category and metadata filters to them.
+Ranking runs on the client. Aerospike's Top-K queries (available starting in Server 8.2.1) rank whole records, not individual memories within the map, and are not an approximate nearest neighbor index. They cannot return the top memories from this layout. After scoring, the backend fetches the entries of only the best results by key and applies the exact category and metadata filters to them.
 
 Search results have these properties:
 
@@ -127,11 +134,15 @@ Search results have these properties:
 
 The store records the dimension of the first embedding it saves, in the meta record, with create-only semantics so that two processes starting together agree. After that, saving an embedding of a different length, or searching with a query of a different length, raises `EmbeddingDimensionMismatchError` (from `crewai.memory.storage.backend`).
 
+Search reads the current dimension once per query, and `get_record` reads it only when it finds an embedding. A malformed stored embedding raises `CorruptAerospikeEmbeddingError` rather than a query dimension error.
+
 This usually means the embedder changed, for example from a 1,536-dimension model to a 3,072-dimension one. To recover, either configure the embedder that created the store, or clear the store with `memory.reset_all()` and save again. A full reset truncates only this set prefix's two sets and clears the stored dimension, so the next embedding sets a new one. It never touches other sets.
 
 ## Consistency and concurrency
 
 Each write to one scope record is a single atomic call that combines the map upserts, the list appends and the size update, so concurrent saves to the same scope do not overwrite each other. A save that spans several scopes writes several records, and those writes are not atomic as a group. An update that moves a memory to another scope writes the new record before it removes the old one, so a reader can briefly see the memory in both.
+
+An in-place update checks both the record generation and `rev`. This lets it detect a chunk that was deleted and recreated with the same generation and retry against the new record.
 
 Removals read the record and write back with a generation check, and retry against the fresh record if another write got in first. After five attempts they raise a `RuntimeError`. A record that is left with no memories is deleted.
 
@@ -164,6 +175,7 @@ Authentication is out of scope for this release, as described under Limits below
 | Scope | At most 512 characters and 32 segments |
 | Category or memory id | At most 1,024 bytes |
 | One memory | At most 524,288 bytes of estimated payload |
+| One embedding | At most 65,536 dimensions; values must be finite as float32 |
 | Chunk limit | Default 262,144 bytes, at most 524,288 |
 
 Exceeding a size limit on a save raises `ValueError` before anything is written.
@@ -178,4 +190,4 @@ One set prefix is one trust boundary. Scopes and the `private` flag organize and
 
 ### Client requirements
 
-Embeddings are stored as native vector values, so the backend needs an `aerospike-sdk` client that supports the vector value type, including inside a map. Support for that in the currently released `aerospike-sdk` has not been verified. Check that your client exposes the vector type before you depend on this backend, and treat the backend as dependent on that support.
+The backend uses `aerospike-sdk==1.1.0` on Python 3.11 or later. The SDK's minimum server version is 8.2.0; the backend was tested against `aerospike/aerospike-server-enterprise:8.2.1.0`. Embeddings use blobs in standard Aerospike collections. The backend does not require the SDK's vector or Top-K capabilities or their 8.2.1 server minimum.

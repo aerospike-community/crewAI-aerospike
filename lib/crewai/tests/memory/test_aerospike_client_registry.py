@@ -64,6 +64,8 @@ def connect(monkeypatch: pytest.MonkeyPatch) -> ConnectRecorder:
     monkeypatch.setattr(
         aerospike_storage, "_sdk", lambda: (SimpleNamespace(DataSet=fake_data_set), None)
     )
+    monkeypatch.setattr(AerospikeStorage, "_read_bins", lambda self, keys, bins: [None])
+    monkeypatch.setattr(AerospikeStorage, "_reject_unmarked_chunks", lambda self: None)
     monkeypatch.setattr(AerospikeStorage, "_ensure_indexes", lambda self: None)
     return recorder
 

@@ -7,9 +7,9 @@ mode: "wide"
 
 ## Visão Geral
 
-O backend Aerospike é uma implementação do protocolo `StorageBackend` que a `Memory` unificada do CrewAI usa para persistência. Ele fica em `crewai.memory.storage.aerospike_storage` e vem por trás de um extra opcional, `pip install "crewai[aerospike]"`, que instala o cliente `aerospike-sdk`. O cliente é importado sob demanda, então nada muda para projetos que não o usam.
+O backend Aerospike é uma implementação do protocolo `StorageBackend` que a `Memory` unificada do CrewAI usa para persistência. Ele fica em `crewai.memory.storage.aerospike_storage` e é distribuído por meio de um extra opcional, `pip install "crewai[aerospike]"`, que instala `aerospike-sdk==1.1.0` do PyPI. O cliente é importado sob demanda, então nada muda para projetos que não o usam.
 
-Cada escopo lógico é armazenado como um registro Aerospike cujos bins guardam as memórias desse escopo, e o embedding de cada memória é armazenado como um valor vetorial nativo dentro desse registro. A busca é uma varredura com ranqueamento por força bruta (brute-force), e não uma consulta aproximada de vizinhos mais próximos. As seções abaixo explicam cada decisão e o que ela custa. Para experimentar o backend primeiro, siga o [início rápido](/edge/pt-BR/learn/aerospike-memory-quickstart).
+Cada escopo lógico é armazenado como um registro Aerospike cujos bins guardam as memórias desse escopo, e o embedding de cada memória é armazenado como um blob de valores float32 dentro desse registro. A busca é uma varredura com ranqueamento por força bruta (brute-force), e não uma consulta aproximada de vizinhos mais próximos. As seções abaixo explicam cada decisão e o que ela custa. Para experimentar o backend primeiro, siga o [início rápido](/edge/pt-BR/learn/aerospike-memory-quickstart).
 
 ## Como se integra
 
@@ -51,11 +51,12 @@ Cada registro de escopo tem a chave de texto `<scope>|<chunk>`, por exemplo `/te
 |---|---|---|
 | `scope` | string | O caminho do escopo normalizado |
 | `chunk` | inteiro | O número do chunk |
+| `rev` | string | Um token hexadecimal aleatório de 32 caracteres definido a cada salvamento agrupado |
 | `anc` | lista de strings | O escopo e cada ancestral, por exemplo `["/", "/team", "/team/sales"]` |
 | `cats` | lista de strings | As categorias distintas já adicionadas a este registro |
 | `created_at` | lista de inteiros | O momento de criação de cada memória no registro, em microssegundos desde a época, UTC |
 | `mem` | mapa de string para mapa | O id da memória para a entrada da memória |
-| `emb` | mapa de string para vetor | O id da memória para o embedding da memória, como valor vetorial float32 nativo |
+| `emb` | mapa de string para blob | O id da memória para o embedding da memória, como bytes float32 em little-endian |
 | `bytes` | inteiro | Uma estimativa acumulada do tamanho da carga, usada na divisão em chunks |
 
 Cada entrada em `mem` é um mapa com estas chaves:
@@ -73,13 +74,19 @@ Cada entrada em `mem` é um mapa com estas chaves:
 
 ### O registro meta
 
-O set `P_meta` guarda um registro com a chave `store`. Seu bin `dim` guarda a dimensão do embedding do armazenamento, definida quando o primeiro embedding é salvo, e seu bin `fmt` guarda a versão do formato de armazenamento, atualmente 1.
+O set `P_meta` guarda um registro com a chave `store`. Ele é criado quando o primeiro embedding é salvo, com a dimensão dos embeddings do armazenamento em `dim` e a versão do formato (`2`) em `fmt`.
+
+### Formato de armazenamento e atualização da versão prévia
+
+O formato 2 armazena os embeddings como blobs, não como vetores nativos aninhados da versão prévia (`fmt=1`). O backend se recusa a abrir um prefixo cujos metadados identifiquem um formato incompatível. Se não houver metadados, ele verifica se há chunks sem o bin `rev` no set de escopos antes de criar os índices. Isso também rejeita prefixos da versão prévia que nunca armazenaram um embedding, mas permite prefixos vazios e prefixos do formato 2 com apenas memórias sem embeddings.
+
+Para atualizar, exporte os registros do prefixo antigo usando as ferramentas da versão prévia, configure um novo `set_prefix` (por exemplo, `?set_prefix=crewai_memory_v2`) e salve novamente as memórias exportadas no novo armazenamento. Mantenha os sets antigos intactos até verificar o novo armazenamento. Não há conversão ou exclusão automática. Não aponte clientes da versão prévia para o novo prefixo.
 
 ### Por que essas escolhas
 
 Um registro por escopo, com bins de mapa e lista, combina com a forma como a memória é usada. Listar, contar, descrever e excluir operam sobre um escopo ou uma subárvore de escopos, então as memórias de um escopo são lidas juntas, e uma escrita que toca um escopo é uma única chamada atômica em um único registro. Um registro por memória exigiria uma entrada de índice e uma chave por memória e transformaria cada uma dessas operações em muitas leituras pequenas. O preço é que um registro pode crescer, e é por isso que os registros são divididos em chunks.
 
-Os embeddings ficam em seu próprio bin para que cada tipo de leitura toque apenas o que precisa. Listagens, informações de escopo e contagens de categorias leem apenas `mem`. O ranqueamento da busca lê apenas `emb` e depois busca as entradas dos resultados pela chave. Os embeddings são valores vetoriais nativos em um mapa indexado pelo id da memória, e não bytes empacotados, de modo que os dados armazenados são tipados como vetores e o código não precisa de uma convenção de ordem de bytes ou de empacotamento.
+Os embeddings ficam em seu próprio bin para que cada tipo de leitura toque apenas o que precisa. Listagens, informações de escopo e contagens de categorias leem apenas `mem`. O ranqueamento da busca lê apenas `emb` e depois busca as entradas dos resultados pela chave. O SDK publicado e o servidor só aceitam vetores nativos em bins de nível superior, não como valores de um mapa. Os blobs usam quatro bytes por dimensão, sem cabeçalho e sem o custo extra por elemento de uma lista.
 
 Os metadados são armazenados como texto JSON porque são um dicionário arbitrário. O texto preserva qualquer estrutura com exatidão. Os filtros de metadados são aplicados pelo cliente sobre os valores decodificados, e não há índice sobre metadados.
 
@@ -114,7 +121,7 @@ Um exemplo prático: 10.000 memórias candidatas com 1.536 dimensões correspond
 
 O principal controle é o escopo da consulta. Uma consulta com prefixo de escopo lê apenas os registros sob esse prefixo, então passe um escopo para `recall` sempre que souber onde está a resposta. As categorias restringem ainda mais os candidatos.
 
-O ranqueamento roda no cliente porque o vetor de cada memória está aninhado dentro do mapa do registro de seu escopo, um registro guarda muitas memórias, e o ranqueamento vetorial no servidor não é usado. Depois da pontuação, o backend busca pela chave as entradas apenas dos melhores resultados e aplica a elas os filtros exatos de categoria e metadados.
+O ranqueamento é feito no cliente. As consultas Top-K do Aerospike (disponíveis a partir do Server 8.2.1) ranqueiam registros inteiros, não memórias individuais dentro do mapa, e não são um índice aproximado de vizinhos mais próximos. Elas não conseguem retornar as melhores memórias nesse layout. Depois da pontuação, o backend busca pela chave as entradas apenas dos melhores resultados e aplica a elas os filtros exatos de categoria e metadados.
 
 Os resultados da busca têm estas propriedades:
 
@@ -127,11 +134,15 @@ Os resultados da busca têm estas propriedades:
 
 O armazenamento registra a dimensão do primeiro embedding que salva, no registro meta, com semântica somente de criação (create-only) para que dois processos que iniciam juntos concordem. Depois disso, salvar um embedding de tamanho diferente, ou buscar com uma consulta de tamanho diferente, gera `EmbeddingDimensionMismatchError` (de `crewai.memory.storage.backend`).
 
+A busca lê a dimensão atual uma vez por consulta, e `get_record` só a lê quando encontra um embedding. Um embedding armazenado inválido gera `CorruptAerospikeEmbeddingError` em vez de um erro de dimensão da consulta.
+
 Isso geralmente significa que o embedder mudou, por exemplo de um modelo de 1.536 dimensões para um de 3.072 dimensões. Para se recuperar, configure o embedder que criou o armazenamento, ou limpe o armazenamento com `memory.reset_all()` e salve novamente. Um reset completo trunca apenas os dois sets deste prefixo de set e limpa a dimensão armazenada, de modo que o próximo embedding define uma nova. Ele nunca toca em outros sets.
 
 ## Consistência e concorrência
 
 Cada escrita em um registro de escopo é uma única chamada atômica que combina os upserts de mapa, os appends de lista e a atualização de tamanho, então salvamentos concorrentes no mesmo escopo não se sobrescrevem. Um salvamento que abrange vários escopos escreve vários registros, e essas escritas não são atômicas como grupo. Um update que move uma memória para outro escopo escreve o novo registro antes de remover o antigo, então um leitor pode ver brevemente a memória nos dois.
+
+Uma atualização no próprio registro verifica a geração do registro e o `rev`. Isso permite detectar um chunk excluído e recriado com a mesma geração e tentar novamente no novo registro.
 
 As remoções leem o registro e escrevem de volta com verificação de geração (generation), e tentam novamente sobre o registro atualizado se outra escrita entrou primeiro. Após cinco tentativas, geram um `RuntimeError`. Um registro que fica sem nenhuma memória é excluído.
 
@@ -164,6 +175,7 @@ A autenticação está fora do escopo desta versão, como descrito em Limites ab
 | Escopo | No máximo 512 caracteres e 32 segmentos |
 | Categoria ou id de memória | No máximo 1.024 bytes |
 | Uma memória | No máximo 524.288 bytes de carga estimada |
+| Um embedding | No máximo 65.536 dimensões; os valores precisam ser finitos como float32 |
 | Limite de chunk | Padrão 262.144 bytes, no máximo 524.288 |
 
 Exceder um limite de tamanho ao salvar gera `ValueError` antes de qualquer escrita.
@@ -178,4 +190,4 @@ Um prefixo de set é uma fronteira de confiança. Os escopos e o sinalizador `pr
 
 ### Requisitos do cliente
 
-Os embeddings são armazenados como valores vetoriais nativos, portanto o backend precisa de um cliente `aerospike-sdk` que suporte o tipo de valor vetorial, inclusive dentro de um mapa. O suporte a isso no `aerospike-sdk` atualmente publicado não foi verificado. Confirme que o seu cliente expõe o tipo vetorial antes de depender deste backend e trate o backend como dependente desse suporte.
+O backend usa `aerospike-sdk==1.1.0` com Python 3.11 ou mais recente. A versão mínima do servidor para o SDK é 8.2.0; o backend foi testado com `aerospike/aerospike-server-enterprise:8.2.1.0`. Os embeddings usam blobs nas coleções padrão do Aerospike. O backend não precisa dos recursos de vetores ou Top-K do SDK nem da versão 8.2.1 do servidor exigida por esses recursos.

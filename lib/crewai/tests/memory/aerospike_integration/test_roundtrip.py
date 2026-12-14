@@ -67,12 +67,18 @@ def test_scope_record_follows_the_schema_contract(
 
     assert list(records) == ["/proj/a|0"]
     bins = records["/proj/a|0"]
-    assert set(bins) == {"scope", "chunk", "anc", "mem", "emb", "cats", "created_at", "bytes"}
+    assert set(bins) == {
+        "scope", "chunk", "rev", "anc", "mem", "emb", "cats", "created_at", "bytes",
+    }  # fmt: skip
     assert bins["scope"] == "/proj/a"
     assert bins["anc"] == ["/", "/proj", "/proj/a"]
     assert bins["cats"] == ["planning"]
     assert set(bins["mem"]) == {remembered.id}
-    assert isinstance(bins["emb"][remembered.id], sdk.Vector)
+    embedding_blob = bins["emb"][remembered.id]
+    assert isinstance(embedding_blob, bytes)
+    assert len(embedding_blob) == 16 * 4
+    meta_key = sdk.DataSet.of(namespace, f"{scope_set.set_name}_meta").id("store")
+    assert session.get(meta_key).bins == {"dim": 16, "fmt": 2}
     with session.query(scope_set.id("/proj/a|0")).execute() as stream:
         assert [row.is_ok for row in stream] == [True]
 

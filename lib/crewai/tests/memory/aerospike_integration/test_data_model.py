@@ -312,6 +312,21 @@ def test_save_rechecks_store_format_after_open(
     assert dump() == before
 
 
+def test_save_restores_metadata_after_external_reset_at_same_dimension(
+    storage: AerospikeStorage, aerospike_spec: str, make: Make
+) -> None:
+    vector = [1.0, 0.0, 0.0, 0.0]
+    storage.save([make("old", "/a", vector)])
+    other = aerospike_storage_factory(aerospike_spec)
+    assert other is not None
+    other.reset()
+
+    replacement = make("new", "/a", vector)
+    storage.save([replacement])
+
+    assert [hit.id for hit, _ in other.search(vector)] == [replacement.id]
+
+
 def test_embedding_blob_is_replaced_and_ranked(
     storage: AerospikeStorage, make: Make, dump: Dump
 ) -> None:
@@ -380,11 +395,13 @@ def test_corrupt_embedding_is_rejected_on_read_and_search(
             corrupt()
         else:
             patch.setattr(storage, "_fetch_entries", corrupt_then_fetch)
-        with pytest.raises(CorruptAerospikeEmbeddingError, match=message):
+        with pytest.raises(CorruptAerospikeEmbeddingError, match=message) as search:
             storage.search(vector, scope_prefix="/a")
+        assert record.id in str(search.value)
 
-    with pytest.raises(CorruptAerospikeEmbeddingError, match=message):
+    with pytest.raises(CorruptAerospikeEmbeddingError, match=message) as read:
         storage.get_record(record.id)
+    assert record.id in str(read.value)
 
 
 def test_readers_refresh_dimension_after_external_reset(
@@ -687,6 +704,46 @@ def test_update_retries_after_chunk_recreated_with_same_generation(
     assert storage.delete(older_than=datetime(2024, 1, 3)) == 1
     assert storage.get_record(target.id) is None
     assert storage.get_record(survivor.id) is not None
+
+
+@pytest.mark.parametrize("whole_chunk", [True, False], ids=["whole", "partial"])
+def test_delete_retries_after_chunk_recreated_with_same_generation(
+    storage: AerospikeStorage,
+    aerospike_spec: str,
+    make: Make,
+    dump: Dump,
+    monkeypatch: pytest.MonkeyPatch,
+    whole_chunk: bool,
+) -> None:
+    other = aerospike_storage_factory(aerospike_spec)
+    assert other is not None
+    vector = [1, 0, 0, 0]
+    created_at = datetime(2024, 1, 1)
+    target = make("target", "/a", vector, created_at=created_at)
+    remaining = make("remaining", "/a", vector)
+    replacement = make("replacement", "/a", vector, created_at=created_at)
+    storage.save([target] if whole_chunk else [target, remaining])
+    read = storage._read_bins
+    new_bins: dict[str, Any] = {}
+
+    def read_then_recreate(
+        keys: list[Any], bins: list[str]
+    ) -> list[tuple[dict[str, Any], int] | None]:
+        rows = read(keys, bins)
+        if "mem" in bins and not new_bins:
+            assert rows[0] is not None and target.id in rows[0][0]["mem"]
+            assert other.delete(scope_prefix="/a") == (1 if whole_chunk else 2)
+            other.save([replacement])
+            (current,) = other._read_bins(keys, bins)
+            assert current is not None and current[1] == rows[0][1] == 1
+            new_bins.update(dump()["/a|0"])
+        return rows
+
+    monkeypatch.setattr(storage, "_read_bins", read_then_recreate)
+
+    assert storage.delete(record_ids=[target.id]) == 0
+    assert new_bins
+    assert dump()["/a|0"] == new_bins
 
 
 def test_update_without_embedding_drops_the_old_vector(

@@ -773,7 +773,8 @@ class AerospikeStorage:
 
     def _ensure_dimension(self, new_dim: int) -> None:
         """Record the dimension on the first embedding and reject any other."""
-        # A cached dimension may predate a reset or the creation of preview metadata.
+        # A matching cached dim doesn't prove the meta record still exists
+        # after another client resets the store, or that fmt is still supported.
         stored = self._stored_dim(refresh=True)
         if stored is None:
             try:
@@ -825,6 +826,17 @@ class AerospikeStorage:
                 "Invalid Aerospike embedding blob: expected only finite float32 values."
             )
         return array
+
+    def _decode_record_embedding(
+        self, record_id: str, blob: object, expected_dim: int | None
+    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+        """Decode a blob, identifying the affected memory if it is corrupt."""
+        try:
+            return self._decode_embedding(blob, expected_dim)
+        except CorruptAerospikeEmbeddingError as exc:
+            raise CorruptAerospikeEmbeddingError(
+                f"Memory record {record_id!r}: {exc}"
+            ) from exc
 
     # -- low-level reads ----------------------------------------------------
 
@@ -1233,14 +1245,14 @@ class AerospikeStorage:
     ) -> int:
         """Remove the memories of one record that ``match`` selects.
 
-        One generation-checked write per record: a concurrent save makes the
-        check fail and the removal is retried against the fresh record. A record
-        left with no memory is deleted. Returns the number removed.
+        Each write checks the generation and revision so concurrent changes or
+        recreation of the chunk cause a retry against the current record.
+        A record left with no memory is deleted. Returns the number removed.
         """
         api = self._api
         key = self._key(scope, chunk)
         for _ in range(_GENERATION_RETRIES):
-            row = preread or self._read_bins([key], ["mem"])[0]
+            row = preread or self._read_bins([key], ["mem", "rev"])[0]
             preread = None
             if row is None:
                 return 0
@@ -1249,12 +1261,22 @@ class AerospikeStorage:
             gone = [i for i, e in mem.items() if match(i, e)]
             if not gone:
                 return 0
+            rev = bins.get("rev")
+            if rev is None:
+                raise self._incompatible_format("a scope chunk without rev")
+            # A replacement chunk can reuse the same generation number.
+            same_chunk = api.Exp.eq(api.Exp.string_bin("rev"), api.Exp.string_val(rev))
             gone_set = set(gone)
             try:
                 if len(gone) == len(mem):
-                    self._session.delete(key).ensure_generation_is(
-                        generation
-                    ).execute().close()
+                    (
+                        self._session.delete(key)
+                        .ensure_generation_is(generation)
+                        .where(same_chunk)
+                        .fail_on_filtered_out()
+                        .execute()
+                        .close()
+                    )
                 else:
                     removed_ts = {mem[i]["ts"] for i in gone}
                     kept = Counter(
@@ -1266,6 +1288,8 @@ class AerospikeStorage:
                     write = (
                         self._session.update(key)
                         .ensure_generation_is(generation)
+                        .where(same_chunk)
+                        .fail_on_filtered_out()
                         .bin("mem")
                         .on_map_key_list(gone)
                         .remove()
@@ -1280,7 +1304,7 @@ class AerospikeStorage:
                         # Removal by value drops every copy; restore the kept ones.
                         write = write.bin("created_at").list_append_items([ts] * count)
                     write.bin("bytes").add(-freed).execute().close()
-            except api.GenerationError:
+            except (api.GenerationError, api.FilteredOutError):
                 continue
             except api.RecordNotFoundError:
                 return 0
@@ -1393,7 +1417,9 @@ class AerospikeStorage:
             embedding = None
             if record_id in blobs:
                 stored = self._stored_dim(refresh=True)
-                embedding = self._decode_embedding(blobs[record_id], stored).tolist()
+                embedding = self._decode_record_embedding(
+                    record_id, blobs[record_id], stored
+                ).tolist()
             return _entry_to_record(scope, record_id, entry, embedding)
         return None
 
@@ -1457,7 +1483,8 @@ class AerospikeStorage:
             return []
         query = np.asarray(query_embedding, dtype=np.float64)
         query_dim = query.shape[0]
-        # Another client may have reset the store since we cached its dimension.
+        # Even a query matching the cache can be stale after another client
+        # resets and reinitializes the store with a different dimension.
         stored = self._stored_dim(refresh=True)
         if stored is None:
             return []
@@ -1476,7 +1503,10 @@ class AerospikeStorage:
                 blobs = dict(list(blobs.items())[:room])
             if blobs:
                 matrix = np.vstack(
-                    [self._decode_embedding(blob, stored) for blob in blobs.values()]
+                    [
+                        self._decode_record_embedding(record_id, blob, stored)
+                        for record_id, blob in blobs.items()
+                    ]
                 ).astype(np.float64)
                 scores = _cosine_scores(matrix, query)
                 for record_id, score in zip(blobs, scores, strict=True):
@@ -1514,7 +1544,9 @@ class AerospikeStorage:
                     continue
                 if not _entry_matches(entry, categories, metadata_filter):
                     continue
-                embedding = self._decode_embedding(blobs[record_id], stored).tolist()
+                embedding = self._decode_record_embedding(
+                    record_id, blobs[record_id], stored
+                ).tolist()
                 results.append(
                     (_entry_to_record(scope, record_id, entry, embedding), score)
                 )
@@ -1586,7 +1618,7 @@ class AerospikeStorage:
         removed = 0
         for start in range(0, len(targets), _BATCH_KEYS // 4):
             window = targets[start : start + _BATCH_KEYS // 4]
-            rows = self._read_bins([self._key(s, c) for s, c in window], ["mem"])
+            rows = self._read_bins([self._key(s, c) for s, c in window], ["mem", "rev"])
             for (scope, chunk), row in zip(window, rows, strict=True):
                 if row is not None:
                     removed += self._remove_entries(scope, chunk, match, row)

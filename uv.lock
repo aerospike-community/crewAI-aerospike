@@ -25,7 +25,6 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P3D"
 
 [options.exclude-newer-package]
-aerospike-sdk = "2026-12-12T00:00:00Z"
 certifi = "2026-10-21T00:00:00Z"
 langsmith = "2026-06-20T00:00:00Z"
 msgpack = "2026-10-26T00:00:00Z"

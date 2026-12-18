@@ -281,7 +281,7 @@ def test_stale_delete_does_not_lose_a_concurrent_save(
 ) -> None:
     first = make("first", "/race", [1, 0, 0, 0])
     storage.save([first])
-    stale = storage._read_bins([storage._key("/race", 0)], ["mem"])[0]
+    stale = storage._read_bins([storage._key("/race", 0)], ["mem", "rev"])[0]
     assert stale is not None
     second = make("second", "/race", [0, 1, 0, 0])
     storage.save([second])  # bumps the record's generation after the read

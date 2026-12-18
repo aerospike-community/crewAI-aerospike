@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import inspect
 import os
+import struct
 import sys
 import time
 from types import SimpleNamespace
@@ -24,21 +25,21 @@ import pytest
 import crewai.memory.storage.aerospike_storage as aerospike_storage
 from crewai.memory.storage.aerospike_storage import (
     AerospikeStorage,
+    CorruptAerospikeEmbeddingError,
     _ancestors,
     _batch_dimension,
     _check_dimension,
     _child_scope,
     _cosine_scores,
+    _encode_embedding,
     _entry_matches,
     _entry_to_record,
     _from_micros,
-    _from_vector,
     _normalize_scope,
     _off_event_loop,
     _record_to_entry,
     _scope_matches,
     _to_micros,
-    _to_vector,
     aerospike_storage_factory,
 )
 from crewai.memory.storage.backend import (
@@ -63,8 +64,26 @@ def _unconnected() -> AerospikeStorage:
     return object.__new__(AerospikeStorage)
 
 
+def test_unmarked_chunk_guard_surfaces_query_error_after_empty_result() -> None:
+    sdk = pytest.importorskip("aerospike_sdk")
+    storage = _unconnected()
+    storage._api = sdk
+    storage._scope_set = sdk.DataSet.of("test", "memory")
+    session = MagicMock()
+    storage._connection = SimpleNamespace(session=session)
+    query = session.query.return_value.where.return_value.with_no_bins.return_value
+    error = sdk.RecordResult(
+        key=storage._scope_set.id("/a|0"), record=None, result_code=sdk.ResultCode.TIMEOUT
+    )
+    query.limit.return_value.first.side_effect = [None, error]
+
+    with pytest.raises(sdk.TimeoutError):
+        storage._reject_unmarked_chunks()
+
+
 def _batch_storage(rows: list[Any]) -> AerospikeStorage:
     sdk = pytest.importorskip("aerospike_sdk")
+    sync = pytest.importorskip("aerospike_sdk.sync")
     storage = _unconnected()
     storage._api = sdk
     session = MagicMock()
@@ -74,7 +93,7 @@ def _batch_storage(rows: list[Any]) -> AerospikeStorage:
     builder.map_size.return_value = builder
     builder.include_missing_keys.return_value = builder
     session.delete.return_value = builder
-    builder.execute.return_value = sdk.SyncRecordStream(iter(rows))
+    builder.execute.return_value = sync.RecordStream(iter(rows))
     return storage
 
 
@@ -157,18 +176,46 @@ def test_protocol_surface_without_a_connection() -> None:
     assert callable(storage.close)
 
 
-def test_native_vector_roundtrip() -> None:
-    sdk = pytest.importorskip("aerospike_sdk")
+def test_embedding_blob_uses_little_endian_float32() -> None:
     values = [0.1, -0.25, 3.5, 0.0]
 
-    vector = _to_vector(values)
+    blob = _encode_embedding(values)
 
-    assert isinstance(vector, sdk.Vector)
-    assert not isinstance(vector, bytes | bytearray)
-    back = _from_vector(vector)
-    assert back.dtype == np.float32
-    assert len(back) == len(values)
-    np.testing.assert_allclose(back, values, rtol=1e-6)
+    assert type(blob) is bytes
+    assert blob == struct.pack("<4f", *values)
+    np.testing.assert_array_equal(
+        AerospikeStorage._decode_embedding(blob, expected_dim=4),
+        np.array(values, dtype="<f4"),
+    )
+
+
+def test_embedding_blob_preserves_preview_size_limit() -> None:
+    assert len(_encode_embedding([0.0] * 65_536)) == 256 * 1024
+    with pytest.raises(ValueError, match="65536 dimensions"):
+        _encode_embedding([0.0] * 65_537)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 1e39])
+def test_embedding_blob_rejects_nonfinite_float32_values(value: float) -> None:
+    with pytest.raises(ValueError, match="finite float32"):
+        _encode_embedding([1.0, value])
+
+
+@pytest.mark.parametrize(
+    ("blob", "message"),
+    [
+        (None, "expected float32 bytes"),
+        (b"", "expected float32 bytes"),
+        (b"\x01\x02\x03", "expected float32 bytes"),
+        (struct.pack("<f", 1.0), "expected 2 dimensions, found 1"),
+        (struct.pack("<3f", 1.0, 0.0, 0.0), "expected 2 dimensions, found 3"),
+        (struct.pack("<2f", 1.0, float("nan")), "finite float32"),
+        (struct.pack("<2f", 1.0, float("inf")), "finite float32"),
+    ],
+)
+def test_decode_embedding_rejects_corrupt_blobs(blob: bytes | None, message: str) -> None:
+    with pytest.raises(CorruptAerospikeEmbeddingError, match=message):
+        AerospikeStorage._decode_embedding(blob, expected_dim=2)
 
 
 def test_dimension_mismatch_raises_embedding_dimension_mismatch_error() -> None:
@@ -509,5 +556,5 @@ def test_missing_sdk_gives_install_hint(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setitem(sys.modules, "aerospike_sdk", None)
     monkeypatch.setitem(sys.modules, "aerospike_sdk.sync", None)
 
-    with pytest.raises(ImportError, match=r"crewai\[aerospike\]"):
+    with pytest.raises(ImportError, match=r"Python 3\.11\+.*crewai\[aerospike\]"):
         aerospike_storage._sdk()

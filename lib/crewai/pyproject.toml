@@ -142,7 +142,7 @@ qdrant-edge = [
 ]
 # The Aerospike SDK requires Python 3.11 or newer.
 aerospike = [
-    "aerospike-sdk; python_version >= '3.11'",
+    "aerospike-sdk==1.1.0; python_version >= '3.11'",
     "numpy",
 ]
 

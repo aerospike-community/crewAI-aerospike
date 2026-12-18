@@ -18,14 +18,13 @@ Este início rápido executa um servidor sem autenticação configurada, e a esp
 - Python 3.11 ou mais recente.
 - Docker.
 - Um provedor de embeddings configurado como você faria para qualquer uso de `Memory`. O embedder padrão precisa de `OPENAI_API_KEY`; para usar outro provedor, passe `embedder=` para `Memory`.
-- Um cliente que suporte valores vetoriais. Os embeddings são armazenados como valores vetoriais nativos, portanto o cliente Aerospike precisa suportá-los. Leia a seção Requisitos do cliente, em Limites, no [documento de design](/edge/pt-BR/learn/aerospike-memory-design) antes de depender disso em um projeto.
 
 ## Inicie um servidor
 
-Execute a imagem do servidor Aerospike. As portas são publicadas somente no endereço de loopback, porque este servidor não tem autenticação.
+Execute a imagem testada do Aerospike Enterprise Server 8.2.1.0. As portas são publicadas somente no endereço de loopback, porque este servidor não tem autenticação.
 
 ```bash
-docker run -d --name crewai-aerospike --ulimit nofile=15000:15000 -p 127.0.0.1:3000-3002:3000-3002 aerospike/aerospike-server
+docker run -d --name crewai-aerospike --ulimit nofile=15000:15000 -p 127.0.0.1:3000-3002:3000-3002 aerospike/aerospike-server-enterprise:8.2.1.0
 ```
 
 O servidor leva alguns segundos para iniciar. A configuração padrão da imagem inclui um namespace chamado `test`, que o exemplo abaixo usa. Para usar outro namespace, altere a última parte da especificação.
@@ -36,7 +35,11 @@ O servidor leva alguns segundos para iniciar. A configuração padrão da imagem
 pip install "crewai[aerospike]"
 ```
 
-O extra `aerospike` instala o cliente `aerospike-sdk` e o `numpy`, e exige Python 3.11 ou mais recente.
+O extra `aerospike` instala `aerospike-sdk==1.1.0` do PyPI e `numpy`. O SDK exige Aerospike Server 8.2.0 ou mais recente; o backend não precisa dos recursos vetoriais nativos introduzidos na versão 8.2.1.
+
+<Warning>
+Se você usou a versão prévia do backend, use um novo `set_prefix` para esta versão. Para preservar as memórias, exporte-as com as ferramentas da versão prévia e salve os registros novamente no novo prefixo. O backend não migra nem exclui os dados antigos. Consulte a seção “Formato de armazenamento e atualização da versão prévia” no [documento de design](/edge/pt-BR/learn/aerospike-memory-design).
+</Warning>
 
 ## Como usar
 
@@ -75,7 +78,7 @@ Ao executar o script, é impressa uma linha por memória recuperada, com a pontu
 0.74  /demo/planning  The Q3 launch is planned for the first week of October.
 ```
 
-A pontuação é a pontuação de relevância combinada que o `recall` informa, portanto seu valor exato depende do seu embedder. Se a linha aparecer, o registro foi gravado no servidor e lido de volta pela busca vetorial.
+A pontuação é a pontuação de relevância combinada que o `recall` informa, portanto seu valor exato depende do seu embedder. Se a linha aparecer, o registro foi gravado no servidor e recuperado pelo ranqueamento por similaridade de cosseno no cliente.
 
 Quando terminar, pare e remova o servidor com `docker rm -f crewai-aerospike`.
 

@@ -66,7 +66,7 @@ import queue
 import re
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from uuid import uuid4
 
 import numpy as np
@@ -800,7 +800,7 @@ class AerospikeStorage:
     @staticmethod
     def _decode_embedding(
         blob: object, expected_dim: int | None
-    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+    ) -> np.ndarray[tuple[int], np.dtype[np.float32]]:
         """Validate a stored blob against the caller's observed store dimension."""
         if (
             not isinstance(blob, bytes)
@@ -825,11 +825,12 @@ class AerospikeStorage:
             raise CorruptAerospikeEmbeddingError(
                 "Invalid Aerospike embedding blob: expected only finite float32 values."
             )
-        return array
+        # frombuffer always returns a 1-D array, but its stubs don't track that.
+        return cast("np.ndarray[tuple[int], np.dtype[np.float32]]", array)
 
     def _decode_record_embedding(
         self, record_id: str, blob: object, expected_dim: int | None
-    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+    ) -> np.ndarray[tuple[int], np.dtype[np.float32]]:
         """Decode a blob, identifying the affected memory if it is corrupt."""
         try:
             return self._decode_embedding(blob, expected_dim)
